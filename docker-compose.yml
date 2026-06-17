@@ -1,0 +1,165 @@
+services:
+  # =========================================================
+  # orders-svc — punto de entrada, lanza N workers concurrentes
+  # =========================================================
+  orders:
+    build: ./app
+    container_name: obs-orders
+    ports:
+      - "8080:8080"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=alloy:4317
+      - OTEL_SERVICE_NAME=orders-svc
+      - CATALOG_URL=http://catalog:8083
+    depends_on:
+      - alloy
+      - catalog
+    networks:
+      - obsnet
+    labels:
+      logging: "promtail"
+      app: "orders-svc"
+
+  # =========================================================
+  # catalog-svc — primer hop (orders → catalog)
+  # =========================================================
+  catalog:
+    build: ./services/catalog
+    container_name: obs-catalog
+    ports:
+      - "8083:8083"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=alloy:4317
+      - OTEL_SERVICE_NAME=catalog-svc
+      - PAYMENTS_URL=http://payments:8081
+    depends_on:
+      - alloy
+      - payments
+    networks:
+      - obsnet
+    labels:
+      logging: "promtail"
+      app: "catalog-svc"
+
+  # =========================================================
+  # payments-svc — segundo hop (catalog → payments)
+  # =========================================================
+  payments:
+    build: ./services/payments
+    container_name: obs-payments
+    ports:
+      - "8081:8081"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=alloy:4317
+      - OTEL_SERVICE_NAME=payments-svc
+      - INVENTORY_URL=http://inventory:8082
+    depends_on:
+      - alloy
+      - inventory
+    networks:
+      - obsnet
+    labels:
+      logging: "promtail"
+      app: "payments-svc"
+
+  # =========================================================
+  # inventory-svc — terminal de la cadena
+  # =========================================================
+  inventory:
+    build: ./services/inventory
+    container_name: obs-inventory
+    ports:
+      - "8082:8082"
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=alloy:4317
+      - OTEL_SERVICE_NAME=inventory-svc
+    depends_on:
+      - alloy
+    networks:
+      - obsnet
+    labels:
+      logging: "promtail"
+      app: "inventory-svc"
+
+  # =========================================================
+  # Grafana Alloy — recolector unificado (métricas/logs/trazas)
+  # =========================================================
+  alloy:
+    image: grafana/alloy:v1.5.1
+    container_name: obs-alloy
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - /etc/alloy/config.alloy
+    ports:
+      - "12345:12345"
+      - "4317:4317"
+      - "4318:4318"
+    volumes:
+      - ./alloy/config.alloy:/etc/alloy/config.alloy:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - obsnet
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: obs-prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-remote-write-receiver
+      - --enable-feature=exemplar-storage
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    networks:
+      - obsnet
+
+  loki:
+    image: grafana/loki:3.2.1
+    container_name: obs-loki
+    command: -config.file=/etc/loki/loki-config.yml
+    ports:
+      - "3100:3100"
+    volumes:
+      - ./loki/loki-config.yml:/etc/loki/loki-config.yml:ro
+    networks:
+      - obsnet
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: obs-jaeger
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+    ports:
+      - "16686:16686"
+      - "14250:14250"
+    networks:
+      - obsnet
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: obs-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_AUTH_ANONYMOUS_ENABLED=true
+      - GF_AUTH_ANONYMOUS_ORG_ROLE=Admin
+      - GF_FEATURE_TOGGLES_ENABLE=traceqlEditor
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+      - loki
+      - jaeger
+    networks:
+      - obsnet
+
+networks:
+  obsnet:
+    driver: bridge

@@ -1,0 +1,125 @@
+// ============================================================
+// Grafana Alloy — agente recolector unificado
+// ============================================================
+// 1) Recibe TRAZAS por OTLP desde la app y las reenvía a Jaeger.
+// 2) Scrapea MÉTRICAS del endpoint /metrics de la app y las
+//    empuja a Prometheus por remote_write.
+// 3) Lee LOGS de los contenedores Docker y los envía a Loki.
+// ============================================================
+
+logging {
+  level  = "info"
+  format = "logfmt"
+}
+
+// ------------------------------------------------------------
+// (1) Pipeline de TRAZAS — OTLP in → Jaeger out
+// ------------------------------------------------------------
+otelcol.receiver.otlp "default" {
+  grpc { endpoint = "0.0.0.0:4317" }
+  http { endpoint = "0.0.0.0:4318" }
+
+  output {
+    traces = [otelcol.processor.batch.default.input]
+  }
+}
+
+otelcol.processor.batch "default" {
+  output {
+    traces = [otelcol.exporter.otlp.jaeger.input]
+  }
+}
+
+otelcol.exporter.otlp "jaeger" {
+  client {
+    endpoint = "jaeger:4317"
+    tls { insecure = true }
+  }
+}
+
+// ------------------------------------------------------------
+// (2) Pipeline de MÉTRICAS — scrape /metrics → Prometheus
+// ------------------------------------------------------------
+prometheus.scrape "services" {
+  targets = [
+    { __address__ = "orders:8080",    job = "orders-svc" },
+    { __address__ = "catalog:8083",   job = "catalog-svc" },
+    { __address__ = "payments:8081",  job = "payments-svc" },
+    { __address__ = "inventory:8082", job = "inventory-svc" },
+  ]
+  forward_to      = [prometheus.remote_write.local.receiver]
+  scrape_interval = "5s"
+  scrape_timeout  = "4s"
+  metrics_path    = "/metrics"
+}
+
+prometheus.remote_write "local" {
+  endpoint {
+    url = "http://prometheus:9090/api/v1/write"
+  }
+}
+
+// ------------------------------------------------------------
+// (3) Pipeline de LOGS — Docker containers → Loki
+// ------------------------------------------------------------
+discovery.docker "containers" {
+  host = "unix:///var/run/docker.sock"
+}
+
+discovery.relabel "containers" {
+  targets = discovery.docker.containers.targets
+
+  rule {
+    source_labels = ["__meta_docker_container_name"]
+    regex         = "/(.*)"
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_app"]
+    target_label  = "app"
+  }
+}
+
+loki.source.docker "default" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.containers.output
+  labels     = { source = "docker" }
+  forward_to = [loki.process.json.receiver]
+}
+
+// Si el log es JSON (lo que emite nuestra app), extraemos campos
+// útiles como trace_id, level y service y los promovemos a labels.
+loki.process "json" {
+  forward_to = [loki.write.default.receiver]
+
+  stage.json {
+    expressions = {
+      level    = "level",
+      service  = "service",
+      trace_id = "trace_id",
+      span_id  = "span_id",
+      message  = "message",
+    }
+  }
+
+  stage.labels {
+    values = {
+      level   = "",
+      service = "",
+    }
+  }
+
+  // trace_id queda como campo extraído (no label) para no inflar cardinalidad.
+  stage.structured_metadata {
+    values = {
+      trace_id = "",
+      span_id  = "",
+    }
+  }
+}
+
+loki.write "default" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}
